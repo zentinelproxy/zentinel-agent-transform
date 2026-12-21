@@ -16,8 +16,8 @@ use zentinel_agent_protocol::v2::{
     GaugeMetric, HealthStatus, MetricsReport, ShutdownReason,
 };
 use zentinel_agent_protocol::{
-    AgentResponse, AuditMetadata, EventType, HeaderOp, RequestBodyChunkEvent, RequestHeadersEvent,
-    ResponseBodyChunkEvent, ResponseHeadersEvent,
+    AgentResponse, AuditMetadata, EventType, HeaderOp, RequestBodyChunkEvent, RequestCompleteEvent,
+    RequestHeadersEvent, ResponseBodyChunkEvent, ResponseHeadersEvent,
 };
 
 /// Transform Agent for Zentinel.
@@ -632,6 +632,23 @@ impl AgentHandlerV2 for TransformAgent {
         response
     }
 
+    /// Release the stored context of a request that has finished.
+    ///
+    /// The context is stored when a request rule matches and is taken back by
+    /// the response handlers. A request whose response headers never reach
+    /// this agent (another agent refused it, the upstream did not answer, the
+    /// client went away) and a matched response that has no body chunk would
+    /// keep it until the agent stops. The proxy sends this event at the end of
+    /// every request to each agent that took part, whatever its `events` list
+    /// says (Zentinel 26.11_3 and later).
+    async fn on_request_complete(&self, event: RequestCompleteEvent) -> AgentResponse {
+        self.request_contexts
+            .write()
+            .await
+            .remove(&event.correlation_id);
+        AgentResponse::default_allow()
+    }
+
     /// Return current health status.
     fn health_status(&self) -> HealthStatus {
         let agent_id = "transform".to_string();
@@ -739,6 +756,7 @@ pub enum TransformAgentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zentinel_agent_protocol::{Decision, RequestMetadata};
 
     #[test]
     fn test_parse_query_string() {
@@ -820,5 +838,296 @@ rules: []
         assert_eq!(report.agent_id, "transform");
         assert!(!report.counters.is_empty());
         assert!(!report.gauges.is_empty());
+    }
+
+    /// One rule that changes a request header and a response header for `/api`.
+    const TAG_RULE: &str = r#"
+version: "1"
+rules:
+  - name: "tag-api"
+    match:
+      path:
+        pattern: "/api"
+        type: exact
+    request:
+      headers:
+        set:
+          - name: "X-Tagged"
+            value: "yes"
+    response:
+      headers:
+        set:
+          - name: "X-Served-By"
+            value: "transform"
+"#;
+
+    fn tag_agent() -> TransformAgent {
+        TransformAgent::from_yaml(TAG_RULE).unwrap()
+    }
+
+    fn request_headers_event(correlation_id: &str, path: &str) -> RequestHeadersEvent {
+        RequestHeadersEvent {
+            metadata: RequestMetadata {
+                correlation_id: correlation_id.to_string(),
+                request_id: format!("req-{correlation_id}"),
+                client_ip: "10.0.0.1".to_string(),
+                client_port: 40000,
+                server_name: None,
+                protocol: "HTTP/1.1".to_string(),
+                tls_version: None,
+                tls_cipher: None,
+                route_id: None,
+                upstream_id: None,
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                traceparent: None,
+            },
+            method: "POST".to_string(),
+            uri: path.to_string(),
+            headers: HashMap::new(),
+        }
+    }
+
+    fn request_body_chunk_event(correlation_id: &str, is_last: bool) -> RequestBodyChunkEvent {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let body = r#"{"name":"a"}"#;
+        RequestBodyChunkEvent {
+            correlation_id: correlation_id.to_string(),
+            data: STANDARD.encode(body),
+            is_last,
+            total_size: None,
+            chunk_index: 0,
+            bytes_received: body.len(),
+        }
+    }
+
+    fn response_headers_event(correlation_id: &str) -> ResponseHeadersEvent {
+        ResponseHeadersEvent {
+            correlation_id: correlation_id.to_string(),
+            status: 200,
+            headers: HashMap::new(),
+        }
+    }
+
+    fn response_body_chunk_event(correlation_id: &str, is_last: bool) -> ResponseBodyChunkEvent {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let body = r#"{"ok":true}"#;
+        ResponseBodyChunkEvent {
+            correlation_id: correlation_id.to_string(),
+            data: STANDARD.encode(body),
+            is_last,
+            total_size: None,
+            chunk_index: 0,
+            bytes_sent: body.len(),
+        }
+    }
+
+    fn complete_event(correlation_id: &str) -> RequestCompleteEvent {
+        RequestCompleteEvent {
+            correlation_id: correlation_id.to_string(),
+            status: 200,
+            duration_ms: 5,
+            request_body_size: 0,
+            response_body_size: 0,
+            upstream_attempts: 1,
+            upstream: None,
+            from_cache: false,
+            error: None,
+        }
+    }
+
+    /// Requests whose context the agent still holds.
+    async fn held(agent: &TransformAgent) -> usize {
+        agent.request_contexts.read().await.len()
+    }
+
+    fn in_flight_gauge(agent: &TransformAgent) -> f64 {
+        agent
+            .metrics_report()
+            .expect("the agent reports metrics")
+            .gauges
+            .iter()
+            .find(|g| g.name == "transform_in_flight_requests")
+            .expect("the in-flight gauge is reported")
+            .value
+    }
+
+    fn served_by_header() -> HeaderOp {
+        HeaderOp::Set {
+            name: "X-Served-By".to_string(),
+            value: "transform".to_string(),
+        }
+    }
+
+    /// A request whose response headers never reach this agent (another agent
+    /// refused it, the upstream never answered, the client left) is only
+    /// released by the request-complete event.
+    #[tokio::test]
+    async fn context_of_a_request_without_response_headers_is_released_on_complete() {
+        let agent = tag_agent();
+
+        let response = agent
+            .on_request_headers(request_headers_event("no-response", "/api"))
+            .await;
+        assert_eq!(response.request_headers.len(), 1);
+        assert_eq!(held(&agent).await, 1);
+        assert_eq!(in_flight_gauge(&agent), 1.0);
+
+        let response = agent
+            .on_request_complete(complete_event("no-response"))
+            .await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, 0);
+        assert_eq!(in_flight_gauge(&agent), 0.0);
+    }
+
+    /// The body handler stores the context again after each chunk, so a client
+    /// that goes away after a chunk leaves it behind as well.
+    #[tokio::test]
+    async fn context_of_a_request_cut_off_after_a_body_chunk_is_released_on_complete() {
+        let agent = tag_agent();
+
+        agent
+            .on_request_headers(request_headers_event("cut-off", "/api"))
+            .await;
+        agent
+            .on_request_body_chunk(request_body_chunk_event("cut-off", false))
+            .await;
+        assert_eq!(held(&agent).await, 1);
+
+        agent.on_request_complete(complete_event("cut-off")).await;
+        assert_eq!(held(&agent).await, 0);
+        assert_eq!(in_flight_gauge(&agent), 0.0);
+    }
+
+    /// A matched response keeps the context for the body phase; a response
+    /// without a body (204, HEAD) never takes it back.
+    #[tokio::test]
+    async fn context_of_a_response_without_a_body_chunk_is_released_on_complete() {
+        let agent = tag_agent();
+
+        agent
+            .on_request_headers(request_headers_event("no-body", "/api"))
+            .await;
+        let response = agent
+            .on_response_headers(response_headers_event("no-body"))
+            .await;
+        assert_eq!(response.response_headers, vec![served_by_header()]);
+        assert_eq!(held(&agent).await, 1);
+
+        agent.on_request_complete(complete_event("no-body")).await;
+        assert_eq!(held(&agent).await, 0);
+        assert_eq!(in_flight_gauge(&agent), 0.0);
+    }
+
+    /// In the normal order the request and response rules are applied before
+    /// the request-complete event, and the event then has nothing to remove.
+    #[tokio::test]
+    async fn complete_after_all_phases_changes_nothing() {
+        let agent = tag_agent();
+
+        let response = agent
+            .on_request_headers(request_headers_event("whole", "/api"))
+            .await;
+        assert_eq!(
+            response.request_headers,
+            vec![HeaderOp::Set {
+                name: "X-Tagged".to_string(),
+                value: "yes".to_string(),
+            }]
+        );
+        agent
+            .on_request_body_chunk(request_body_chunk_event("whole", true))
+            .await;
+        assert_eq!(held(&agent).await, 1);
+
+        let response = agent
+            .on_response_headers(response_headers_event("whole"))
+            .await;
+        assert_eq!(response.response_headers, vec![served_by_header()]);
+        assert_eq!(held(&agent).await, 1);
+
+        let response = agent
+            .on_response_body_chunk(response_body_chunk_event("whole", true))
+            .await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, 0);
+
+        let response = agent.on_request_complete(complete_event("whole")).await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, 0);
+        assert_eq!(agent.requests_total.load(Ordering::Relaxed), 1);
+        assert_eq!(agent.requests_transformed.load(Ordering::Relaxed), 1);
+        assert_eq!(agent.transform_errors.load(Ordering::Relaxed), 0);
+    }
+
+    /// The proxy sends the event to every agent of the route, including for a
+    /// request this agent stored nothing for; that, and a second event for the
+    /// same request, must leave other requests alone.
+    #[tokio::test]
+    async fn complete_for_an_unknown_request_changes_nothing() {
+        let agent = tag_agent();
+
+        let response = agent.on_request_complete(complete_event("unknown")).await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, 0);
+
+        // A request no rule matches stores nothing.
+        agent
+            .on_request_headers(request_headers_event("unmatched", "/other"))
+            .await;
+        assert_eq!(held(&agent).await, 0);
+        agent.on_request_complete(complete_event("unmatched")).await;
+
+        agent
+            .on_request_headers(request_headers_event("other", "/api"))
+            .await;
+        agent
+            .on_request_headers(request_headers_event("done", "/api"))
+            .await;
+        agent.on_request_complete(complete_event("unknown")).await;
+        assert_eq!(held(&agent).await, 2);
+
+        agent.on_request_complete(complete_event("done")).await;
+        agent.on_request_complete(complete_event("done")).await;
+        assert_eq!(held(&agent).await, 1);
+        assert!(agent.request_contexts.read().await.contains_key("other"));
+    }
+
+    /// Nothing stores the context again after the request completed, and a
+    /// correlation ID that comes back afterwards is a new request.
+    #[tokio::test]
+    async fn nothing_is_stored_after_complete_and_a_reused_id_starts_afresh() {
+        let agent = tag_agent();
+
+        agent
+            .on_request_headers(request_headers_event("again", "/api"))
+            .await;
+        agent.on_request_complete(complete_event("again")).await;
+
+        let response = agent
+            .on_request_body_chunk(request_body_chunk_event("again", false))
+            .await;
+        assert!(response.request_headers.is_empty());
+        let response = agent
+            .on_response_headers(response_headers_event("again"))
+            .await;
+        assert!(response.response_headers.is_empty());
+        let response = agent
+            .on_response_body_chunk(response_body_chunk_event("again", true))
+            .await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, 0);
+
+        agent
+            .on_request_headers(request_headers_event("again", "/api"))
+            .await;
+        assert_eq!(held(&agent).await, 1);
+        let response = agent
+            .on_response_headers(response_headers_event("again"))
+            .await;
+        assert_eq!(response.response_headers, vec![served_by_header()]);
+
+        agent.on_request_complete(complete_event("again")).await;
+        assert_eq!(held(&agent).await, 0);
     }
 }
