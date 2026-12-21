@@ -1,6 +1,6 @@
 [package]
 name = "zentinel-agent-transform"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 authors = ["Raskell <hello@raskell.io>"]
 description = "Request and response transformation agent for Zentinel proxy"
@@ -43,9 +43,6 @@ tera = "1"
 
 # JSON path queries
 jsonpath-rust = "0.7"
-
-# XML parsing
-quick-xml = { version = "0.37", features = ["serialize"] }
 
 # Utilities
 base64 = "0.22"
